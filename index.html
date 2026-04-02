@@ -1,0 +1,395 @@
+<!DOCTYPE html>
+<html lang="zh-TW">
+<head>
+    <meta charset="UTF-8">
+    <title>都市 FPS: P2P Swarm Multiplayer</title>
+    <script src="https://unpkg.com/peerjs@1.5.2/dist/peerjs.min.js"></script>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: 'Segoe UI', sans-serif; background-color: #000; }
+        #crosshair {
+            position: absolute; top: 50%; left: 50%;
+            width: 20px; height: 20px; border: 1px solid rgba(0, 255, 255, 0.4);
+            border-radius: 50%; transform: translate(-50%, -50%); pointer-events: none; z-index: 10;
+        }
+        #ui-container {
+            position: absolute; top: 20px; left: 20px;
+            display: flex; flex-direction: column; gap: 10px; z-index: 20; color: #00f2ff;
+        }
+        .status-panel {
+            background: rgba(0, 10, 20, 0.85); padding: 15px;
+            border-left: 4px solid #00f2ff; border-radius: 2px;
+            box-shadow: 0 0 15px rgba(0, 242, 255, 0.2);
+        }
+        .ammo-box {
+            position: absolute; bottom: 40px; right: 40px;
+            background: rgba(0, 0, 0, 0.7); padding: 20px;
+            border: 1px solid #00f2ff; color: #00f2ff; text-align: right;
+        }
+        #ammo-count { font-size: 48px; font-weight: bold; }
+        #hp-bar { width: 200px; height: 10px; background: #222; margin-top: 5px; border-radius: 5px; overflow: hidden; }
+        #hp-fill { width: 100%; height: 100%; background: #ff0055; transition: 0.3s; }
+        #warning {
+            position: absolute; top: 20%; left: 50%; transform: translateX(-50%);
+            color: #ff0055; font-weight: bold; font-size: 28px; display: none;
+            text-shadow: 0 0 10px #ff0000; animation: blink 0.2s infinite;
+        }
+        @keyframes blink { 0%, 100% { opacity: 1; } 50% { opacity: 0; } }
+        
+        #overlay, #win-screen {
+            position: absolute; width: 100%; height: 100%; background: rgba(0,0,0,0.95);
+            display: flex; flex-direction: column; justify-content: center; align-items: center;
+            z-index: 100; color: #00f2ff; text-align: center;
+        }
+        #win-screen { display: none; background: rgba(0, 20, 10, 0.95); border: 5px solid #00ffaa; color: #00ffaa; }
+        button {
+            padding: 15px 50px; background: none; border: 2px solid currentColor;
+            color: inherit; font-size: 20px; cursor: pointer; transition: 0.3s; margin-top: 20px;
+        }
+        button:hover { background: #00f2ff; color: #000; }
+        #peer-ui {
+            background: rgba(0, 255, 255, 0.05); padding: 20px; margin-bottom: 20px;
+            border: 1px dashed #00f2ff; border-radius: 8px;
+        }
+        input {
+            padding: 10px; background: #000; color: #00f2ff; border: 1px solid #00f2ff;
+            margin: 10px; width: 250px; text-align: center;
+        }
+    </style>
+</head>
+<body>
+
+    <div id="overlay">
+        <h1>STALKER SWARM: P2P MULTI</h1>
+        
+        <div id="peer-ui">
+            <p>您的連線 ID: <span id="my-id" style="color: #fff; font-weight: bold;">取得中...</span></p>
+            <input type="text" id="peer-id-input" placeholder="貼上好友的 ID">
+            <br>
+            <button onclick="window.connectToPeer()" style="padding: 10px 20px; font-size: 16px;">連線至好友</button>
+        </div>
+
+        <p>目標：達到 15,000 分以清除區域<br>提示：當房主先按啟動，客人再貼 ID 連線</p>
+        <button onclick="initGame()">啟動協定 (房主/單機)</button>
+    </div>
+
+    <div id="win-screen">
+        <h1 style="font-size: 60px; text-shadow: 0 0 20px #00ffaa;">MISSION ACCOMPLISHED</h1>
+        <p style="font-size: 24px;">威脅已清除。區域安全。<br>最終得分: <span id="final-score">0</span></p>
+        <button onclick="location.reload()">重新開始</button>
+    </div>
+
+    <div id="warning">! CRITICAL SWARM DETECTED !</div>
+    <div id="crosshair"></div>
+    
+    <div id="ui-container">
+        <div class="status-panel">
+            <div>SCORE: <span id="score">0</span> / 15000</div>
+            <div>THREAT LEVEL: <span id="level">1</span></div>
+            <div id="hp-bar"><div id="hp-fill"></div></div>
+        </div>
+    </div>
+
+    <div class="ammo-box">
+        AMMO: <span id="ammo-count">12</span> / 12
+    </div>
+
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { PointerLockControls } from 'three/addons/controls/PointerLockControls.js';
+
+        // --- 核心變數 ---
+        let score = 0, hp = 100, level = 1, isGameOver = false;
+        let ammo = 12, maxAmmo = 12, isReloading = false;
+        let gunSwayX = 0, gunSwayY = 0;
+        let stalkerSpawnRate = 0.2; 
+        let lastSpawnTime = 0;
+        const targets = [], enemyBullets = [], tracers = [];
+
+        // --- 多人連線變數 ---
+        const peer = new Peer();
+        let conn = null;
+        const otherPlayers = {};
+
+        // --- 3D 場景設定 ---
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x020205);
+        scene.fog = new THREE.Fog(0x020205, 10, 150);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        const renderer = new THREE.WebGLRenderer({ antialias: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        document.body.appendChild(renderer.domElement);
+
+        // --- 音效函式 ---
+        const audioCtx = new (window.AudioContext || window.webkitAudioContext)();
+        function playSfx(f, t, d, v=0.1) {
+            const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+            o.type = t; o.frequency.setValueAtTime(f, audioCtx.currentTime);
+            g.gain.setValueAtTime(v, audioCtx.currentTime);
+            g.gain.exponentialRampToValueAtTime(0.01, audioCtx.currentTime + d);
+            o.connect(g); g.connect(audioCtx.destination);
+            o.start(); o.stop(audioCtx.currentTime + d);
+        }
+
+        // --- 環境物體 ---
+        scene.add(new THREE.AmbientLight(0x4040ff, 0.3));
+        const grid = new THREE.GridHelper(400, 40, 0x00ffff, 0x111111);
+        scene.add(grid);
+
+        for (let i = 0; i < 50; i++) {
+            const h = 15 + Math.random() * 45;
+            const b = new THREE.Mesh(new THREE.BoxGeometry(6, h, 6), new THREE.MeshStandardMaterial({ color: 0x050508 }));
+            b.position.set((Math.random()-0.5)*300, h/2, (Math.random()-0.5)*300);
+            scene.add(b);
+        }
+
+        // --- 武器模型 ---
+        const gun = new THREE.Group();
+        const gunBody = new THREE.Mesh(new THREE.BoxGeometry(0.12, 0.18, 0.7), new THREE.MeshStandardMaterial({color: 0x111, metalness: 1}));
+        const muzzle = new THREE.PointLight(0x00ffff, 0, 8);
+        muzzle.position.z = -0.5;
+        gun.add(gunBody, muzzle);
+        gun.position.set(0.35, -0.35, -0.6);
+        camera.add(gun);
+        scene.add(camera);
+
+        // --- 連線邏輯 ---
+        peer.on('open', (id) => { document.getElementById('my-id').innerText = id; });
+
+        peer.on('connection', (connection) => {
+            conn = connection;
+            setupConnection();
+            if (document.getElementById('overlay').style.display !== 'none') initGame();
+        });
+
+        window.connectToPeer = () => {
+            const remoteId = document.getElementById('peer-id-input').value;
+            if (!remoteId) return alert("請輸入 ID");
+            conn = peer.connect(remoteId);
+            setupConnection();
+            initGame();
+        };
+
+        function setupConnection() {
+            conn.on('open', () => { console.log("連線成功"); });
+            conn.on('data', (data) => {
+                if (data.type === 'move') {
+                    if (!otherPlayers[conn.peer]) {
+                        const mesh = new THREE.Mesh(new THREE.BoxGeometry(1, 2, 1), new THREE.MeshStandardMaterial({ color: 0x00ff00 }));
+                        scene.add(mesh);
+                        otherPlayers[conn.peer] = mesh;
+                    }
+                    otherPlayers[conn.peer].position.copy(data.pos);
+                    otherPlayers[conn.peer].rotation.y = data.rot;
+                } else if (data.type === 'shoot') {
+                    createTracer(new THREE.Vector3().copy(data.start), new THREE.Vector3().copy(data.end));
+                    playSfx(400, 'sawtooth', 0.05, 0.05);
+                }
+            });
+        }
+
+        // --- 遊戲功能函式 ---
+        function createTracer(start, end) {
+            const geo = new THREE.BufferGeometry().setFromPoints([start, end]);
+            const mat = new THREE.LineBasicMaterial({ color: 0x00ffff, transparent: true, opacity: 0.8 });
+            const line = new THREE.Line(geo, mat);
+            scene.add(line);
+            tracers.push({ line, life: 1.0 });
+        }
+
+        function spawn() {
+            if (isGameOver) return;
+            const isStalker = Math.random() < stalkerSpawnRate; 
+            const geo = isStalker ? new THREE.TetrahedronGeometry(1.2) : new THREE.IcosahedronGeometry(0.7);
+            const mat = new THREE.MeshStandardMaterial({
+                color: isStalker ? 0xff0044 : 0x00f2ff,
+                emissive: isStalker ? 0xff0000 : 0x00ffff,
+                emissiveIntensity: 2
+            });
+            const star = new THREE.Mesh(geo, mat);
+            const dist = 40 + Math.random() * 40;
+            const ang = Math.random() * Math.PI * 2;
+            star.position.set(Math.cos(ang)*dist, 3+Math.random()*6, Math.sin(ang)*dist);
+            
+            star.userData = { 
+                isStalker, 
+                speed: (isStalker ? 0.07 : 0.08) * (1 + level * 0.15),
+                lastShot: 0,
+                shotInterval: Math.max(800, 2000 - (level * 150))
+            };
+            targets.push(star);
+            scene.add(star);
+        }
+
+        function enemyShoot(star) {
+            const b = new THREE.Mesh(new THREE.SphereGeometry(0.3), new THREE.MeshBasicMaterial({ color: 0xff0000 }));
+            b.position.copy(star.position);
+            const dir = new THREE.Vector3().subVectors(camera.position, star.position).normalize();
+            b.userData = { velocity: dir.multiplyScalar(0.5 + level * 0.08) };
+            enemyBullets.push(b);
+            scene.add(b);
+            playSfx(180, 'sine', 0.2, 0.05);
+        }
+
+        const controls = new PointerLockControls(camera, document.body);
+        window.initGame = () => { 
+            audioCtx.resume(); 
+            controls.lock(); 
+            document.getElementById('overlay').style.display = 'none'; 
+        };
+
+        function checkWin() {
+            if (score >= 15000) {
+                isGameOver = true;
+                controls.unlock();
+                document.getElementById('final-score').innerText = score;
+                document.getElementById('win-screen').style.display = 'flex';
+                playSfx(880, 'sine', 1, 0.1);
+            }
+        }
+
+        function reload() {
+            if (isReloading || ammo === maxAmmo) return;
+            isReloading = true;
+            playSfx(200, 'square', 0.5, 0.05);
+            gun.rotation.x = Math.PI / 4;
+            setTimeout(() => {
+                ammo = maxAmmo;
+                document.getElementById('ammo-count').innerText = ammo;
+                gun.rotation.x = 0;
+                isReloading = false;
+            }, 1000);
+        }
+
+        window.addEventListener('mousedown', () => {
+            if(!controls.isLocked || isReloading || ammo <= 0 || isGameOver) return;
+            ammo--;
+            document.getElementById('ammo-count').innerText = ammo;
+            playSfx(500, 'sawtooth', 0.08, 0.1);
+            muzzle.intensity = 10;
+
+            const ray = new THREE.Raycaster();
+            const swayOffset = new THREE.Vector2(gunSwayX * 0.3, gunSwayY * 0.3);
+            ray.setFromCamera(swayOffset, camera);
+            
+            const targetPos = new THREE.Vector3();
+            const hits = ray.intersectObjects(targets);
+            
+            if(hits.length > 0) {
+                targetPos.copy(hits[0].point);
+                const obj = hits[0].object;
+                score += obj.userData.isStalker ? 500 : 150;
+                level = Math.floor(score / 3000) + 1;
+                document.getElementById('score').innerText = score;
+                document.getElementById('level').innerText = level;
+                scene.remove(obj);
+                targets.splice(targets.indexOf(obj), 1);
+                checkWin();
+            } else {
+                ray.ray.at(100, targetPos);
+            }
+            
+            const gunWorldPos = new THREE.Vector3();
+            gun.getWorldPosition(gunWorldPos);
+            createTracer(gunWorldPos, targetPos);
+
+            // --- 同步射擊 ---
+            if (conn && conn.open) {
+                conn.send({ type: 'shoot', start: gunWorldPos, end: targetPos });
+            }
+
+            setTimeout(() => muzzle.intensity = 0, 40);
+        });
+
+        document.addEventListener('keydown', (e) => { if(e.code === 'KeyR') reload(); keys[e.code] = true; });
+        document.addEventListener('keyup', (e) => keys[e.code] = false);
+
+        let keys = {}, vel = new THREE.Vector3();
+
+        function animate() {
+            requestAnimationFrame(animate);
+            if(controls.isLocked && !isGameOver) {
+                const time = performance.now();
+                
+                stalkerSpawnRate = Math.min(0.95, 0.2 + (time / 180000));
+                const spawnInterval = Math.max(400, 1500 - (level * 150));
+                
+                if (time - lastSpawnTime > spawnInterval) {
+                    spawn();
+                    lastSpawnTime = time;
+                }
+
+                vel.y -= 0.01;
+                camera.position.y += vel.y;
+                if(camera.position.y < 1.6) { camera.position.y = 1.6; vel.y = 0; if(keys['Space']) vel.y = 0.22; }
+                const s = 0.3;
+                let moving = false;
+                if(keys['KeyW']) { controls.moveForward(s); moving = true; }
+                if(keys['KeyS']) { controls.moveForward(-s); moving = true; }
+                if(keys['KeyA']) { controls.moveRight(-s); moving = true; }
+                if(keys['KeyD']) { controls.moveRight(s); moving = true; }
+
+                if (moving) {
+                    gunSwayX = Math.sin(time * 0.012) * 0.12; 
+                    gunSwayY = Math.cos(time * 0.015) * 0.08; 
+                } else {
+                    gunSwayX *= 0.9; gunSwayY *= 0.9;
+                }
+                gun.position.x = 0.35 + gunSwayX;
+                if(!isReloading) gun.position.y = -0.35 + gunSwayY;
+
+                // --- 同步位置 ---
+                if (conn && conn.open) {
+                    conn.send({ type: 'move', pos: camera.position, rot: camera.rotation.y });
+                }
+
+                enemyBullets.forEach((b, i) => {
+                    b.position.add(b.userData.velocity);
+                    if(b.position.distanceTo(camera.position) < 1.3) {
+                        hp -= 10;
+                        document.getElementById('hp-fill').style.width = Math.max(0, hp) + '%';
+                        scene.remove(b); enemyBullets.splice(i, 1);
+                        if(hp <= 0) { alert("戰區陷落！"); location.reload(); }
+                    }
+                });
+
+                targets.forEach((t, i) => {
+                    if(t.userData.isStalker) {
+                        const d = new THREE.Vector3().subVectors(camera.position, t.position).normalize();
+                        t.position.addScaledVector(d, t.userData.speed);
+                        if(time - t.userData.lastShot > t.userData.shotInterval) {
+                            enemyShoot(t);
+                            t.userData.lastShot = time;
+                            document.getElementById('warning').style.display = 'block';
+                            setTimeout(() => document.getElementById('warning').style.display = 'none', 300);
+                        }
+                    }
+                    if(t.position.distanceTo(camera.position) < 1.8) {
+                        hp -= 20;
+                        document.getElementById('hp-fill').style.width = Math.max(0, hp) + '%';
+                        scene.remove(t); targets.splice(i, 1);
+                        if(hp <= 0) { location.reload(); }
+                    }
+                });
+
+                tracers.forEach((t, i) => {
+                    t.life -= 0.1;
+                    t.line.material.opacity = t.life;
+                    if(t.life <= 0) { scene.remove(t.line); tracers.splice(i, 1); }
+                });
+            }
+            renderer.render(scene, camera);
+        }
+        animate();
+    </script>
+</body>
+</html>
